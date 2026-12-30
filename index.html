@@ -47,12 +47,13 @@ const PROJECT_URL='https://dkytozphkucvmemgfoir.supabase.co';
 const PUBLISHABLE_KEY='sb_publishable_VuXAY4EB-XqijjmZ79wFXw_YRz788pF';
 const SITE_URL='https://treekachu.github.io/Parole-Board/';
 const db=window.supabase?.createClient(PROJECT_URL,PUBLISHABLE_KEY,{auth:{flowType:'pkce',persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
-const officerActions=new Set(['new-raid','edit-raid','new-poll','admin-poll','new-team','edit-team','delete-team','publish-roster','approve-member','toggle-open']);
+const officerActions=new Set(['new-raid','edit-raid','new-poll','admin-poll','new-team','edit-team','delete-team','publish-roster','approve-member','toggle-open','bot-register','bot-post-raid','bot-post-poll','bot-post-roster']);
 const officerForms=new Set(['raidForm','pollForm','teamForm']);
 const signupStatuses=['available','tentative','unavailable'];
 function emptyState(){return {officer:false,profile:null,characters:[],players:[],polls:[],votes:{},raids:[],profiles:[],selectedChar:null,selectedPoll:null,selectedRaid:null,selectedTeam:null}}
 let state=emptyState(),account=null,phase='loading',errorMessage='',busy=false,loadVersion=0;
 let page='availability',pollDraft=null,toastTimer;
+let botStatus=null,botLastPost=null,botBusy=false;
 const $=s=>document.querySelector(s);
 const esc=(v)=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid=()=>crypto.randomUUID();
@@ -101,7 +102,7 @@ async function loadBoard(){
 }
 async function syncAccount(session){
  const next=session?.user||null;
- if(next?.id!==account?.id){++loadVersion;state=emptyState();pollDraft=null;page='availability';phase=next?'loading':'signedout'}
+ if(next?.id!==account?.id){++loadVersion;state=emptyState();pollDraft=null;botStatus=null;botLastPost=null;page='availability';phase=next?'loading':'signedout'}
  account=next;if(!next){state=emptyState();phase='signedout';render();return}render();
  try{await loadBoard()}catch(e){phase='error';errorMessage=e.message;render()}
 }
@@ -126,6 +127,23 @@ async function logout(){
  if(!db)return;
  const {error}=await db.auth.signOut();if(error)return toast(error.message);
  await syncAccount(null);
+}
+async function botAction(action,id=null){
+ if(botBusy||busy||phase!=='ready')return;
+ if(action!=='status'&&!state.officer)return toast('Officer permissions required.');
+ if(action.startsWith('post_')&&!confirm('Post this item to the guild raid channel now?'))return;
+ botBusy=true;render();
+ try{
+  const {data,error}=await db.auth.getSession();
+  const token=data?.session?.access_token;if(error||!token)throw new Error('Sign in again.');
+  const res=await fetch(PROJECT_URL+'/functions/v1/parole-officer',{method:'POST',headers:{'Content-Type':'application/json','apikey':PUBLISHABLE_KEY,'Authorization':'Bearer '+token},body:JSON.stringify({action,id})});
+  let result;try{result=await res.json()}catch{throw new Error('Could not reach the Discord function. Confirm it is deployed.')}
+  if(!res.ok||!result.ok)throw new Error(result.error||'Discord integration request failed.');
+  if(action==='status'){botStatus=result;toast(result.connected?'Bot can reach the raid channel.':(result.message||'Bot not connected.'))}
+  else if(action==='register')toast(result.message);
+  else {botLastPost=result.url;toast(result.message)}
+ }catch(e){if(action==='status')botStatus={connected:false,message:e.message};toast(e.message||'Discord connection failed.')}
+ finally{botBusy=false;render()}
 }
 async function saveDraft(r,teams,selectedTeam,message){
  await doWrite(()=>rpc('pb_save_draft',{p_event_id:r.id,p_teams:teams,p_revision:r.revision}),message,()=>{state.selectedTeam=selectedTeam;page='rosters'});
@@ -233,11 +251,14 @@ function renderCharacters(){
  '<section class="card card-pad"><div class="card-head"><div><h2>Account</h2><div class="subhead">Connected to Discord</div></div></div><div class="identity"><div class="avatar">'+esc(state.profile.display_name.slice(0,1))+'</div><div><strong>'+esc(state.profile.display_name)+'</strong><div class="muted">'+(state.officer?'Officer':'Guild member')+'</div></div></div><button class="btn" style="width:100%;margin-top:13px" data-action="logout">Sign out</button><p class="tiny muted" style="margin-top:12px">Characters and your responses are saved to your guild account.</p></section></div>';
 }
 function renderDiscord(){
- const r=activeRaid();const counts=r?raidCounts(r):[];
- return head('Channel integration','The Parole Officer','Preview a proposed Discord announcement. Live channel posting and in-Discord buttons are not connected yet.')+
- '<div class="layout"><div class="card card-pad"><div class="card-head"><div><h2>Discord message preview</h2><div class="subhead">Preview only · bot not connected</div></div><span class="pill pill-blue">Not connected</span></div>'+
- (r?'<div class="field" style="margin-bottom:16px"><label class="label" for="raidSelect">Raid to preview</label>'+selectRaid()+'</div><div class="discord"><div class="discord-message"><div class="discord-avatar">PO</div><div class="discord-body"><div class="discord-name"><strong>The Parole Officer</strong><span class="bot-tag">APP</span><span class="tiny muted">Now</span></div><div class="discord-embed"><h3>'+esc(r.title)+' — Open Raid Signup</h3><p>'+esc(formatDate(r.date))+'</p><p>'+esc(r.notes)+'</p><div class="discord-role-grid">'+roles.map((role,i)=>'<div><b>'+esc(role)+'</b>'+counts[i]+' available'+'</div>').join('')+'</div><p class="tiny muted">'+totalAvailable(r)+' available · '+signupCount(r,'tentative')+' tentative. Teams will be assigned by officers.</p></div><div class="discord-buttons" aria-label="Illustrative Discord actions"><span class="yes">✓ Sign up</span><span>? Tentative</span><span class="no">× Unavailable</span><span class="link">View roster</span></div></div></div></div><div class="card-footer"><span class="tiny muted">Preview only. Buttons in Discord will require a live bot.</span>'+''+'</div>':'<div class="empty">Schedule a raid to preview a message.</div>')+'</div>'+
- '<div class="stack"><div class="card card-pad"><h2>Planned channel integration</h2><div class="divider"></div><p><b class="gold">Announcements</b><br><span class="muted">New raids, reminders and roster updates.</span></p><div class="divider"></div><p><b class="gold">In-channel signups</b><br><span class="muted">Once the bot is configured, responses will sync to this same database.</span></p></div></div></div>';
+ const r=activeRaid(),p=activePoll(),counts=r?raidCounts(r):[];
+ const status=botStatus?.connected?'Channel reachable':botStatus?'Not connected':'Connection not checked';
+ const postControls=state.officer?'<div class="button-row" style="margin-top:15px"><button class="btn btn-primary" data-action="bot-post-raid" '+(r&&!botBusy?'':'disabled')+'>Post raid signup</button><button class="btn" data-action="bot-post-roster" '+(r?.publishedTeams?.length&&!botBusy?'':'disabled')+'>Post published rosters</button></div>':'';
+ return head('Channel integration','The Parole Officer','Post raid signups and availability polls to Discord. Guildies can respond using their linked characters.')+
+ '<div class="layout"><div class="stack"><section class="card card-pad"><div class="card-head"><div><h2>Raid announcement</h2><div class="subhead">Signup totals are a snapshot at posting.</div></div></div>'+
+ (r?'<div class="field" style="margin-bottom:16px"><label class="label" for="raidSelect">Raid event</label>'+selectRaid()+'</div><div class="discord"><div class="discord-message"><div class="discord-avatar">PO</div><div class="discord-body"><div class="discord-name"><strong>The Parole Officer</strong><span class="bot-tag">APP</span></div><div class="discord-embed"><h3>'+esc(r.title)+' — '+(r.open?'Open Raid Signup':'Signups Closed')+'</h3><p>'+esc(formatDate(r.date))+'</p><p>'+esc(r.notes)+'</p><div class="discord-role-grid">'+roles.map((role,i)=>'<div><b>'+esc(role)+'</b>'+counts[i]+' available</div>').join('')+'</div><p class="tiny muted">'+totalAvailable(r)+' available · '+signupCount(r,'tentative')+' tentative. Teams will be assigned by officers.</p></div><div class="discord-buttons" aria-label="Illustrative Discord buttons"><span class="yes">✓ Available</span><span>? Tentative</span><span class="no">× Unavailable</span><span class="link">View board</span></div></div></div></div>'+postControls:'<div class="empty">Schedule a raid to create an announcement.</div>')+'</section>'+
+ '<section class="card card-pad"><div class="card-head"><div><h2>Availability poll</h2><div class="subhead">Members choose multiple times directly in Discord.</div></div></div>'+(p?'<div class="field"><label for="discordPollSelect" class="label">Poll</label><select id="discordPollSelect">'+state.polls.map(x=>'<option value="'+esc(x.id)+'" '+(p.id===x.id?'selected':'')+'>'+esc(x.title)+'</option>').join('')+'</select></div><div class="discord" style="margin-top:15px"><div class="discord-embed"><h3>'+esc(p.title)+'</h3><p>'+p.options.map(o=>'• '+esc(o.label)).join('<br>')+'</p></div><div class="discord-buttons"><span class="link">Vote availability</span><span>Open Parole Board</span></div></div>'+(state.officer?'<button class="btn btn-primary" style="margin-top:14px" data-action="bot-post-poll" '+(botBusy?'disabled':'')+'>Post availability poll</button>':''):'<div class="empty">Create an availability poll first.</div>')+'</section></div>'+
+ '<div class="stack"><section class="card card-pad"><div class="card-head"><h2>Raid channel connection</h2><span class="pill '+(botStatus?.connected?'pill-green':'pill-gold')+'">'+status+'</span></div><p class="muted">'+(botStatus?.connected?'Connected to #'+esc(botStatus.channel_name)+'.':botStatus?.message?esc(botStatus.message):'Check whether the bot can access the configured channel.')+'</p><button class="btn" data-action="bot-check" style="margin-top:12px" '+(botBusy?'disabled':'')+'>'+(botBusy?'Working…':'Check connection')+'</button>'+(state.officer?'<div class="divider"></div><div class="button-row"><button class="btn btn-ghost" data-action="bot-register" '+(botBusy?'disabled':'')+'>Register slash commands</button></div><p class="tiny muted" style="margin-top:8px">Register once after deploying the function and saving the Discord interactions endpoint.</p>':'')+(botLastPost&&botLastPost.startsWith('https://discord.com/channels/665786738198708224/1581359413447364648/')?'<div class="divider"></div><a class="btn" href="'+esc(botLastPost)+'" target="_blank" rel="noopener">View last post in Discord</a>':'')+'</section><section class="card card-pad"><h2>Discord commands</h2><p class="muted" style="margin-top:12px"><b class="gold">/parole raids</b> — view and respond to open raid signups.</p><p class="muted" style="margin-top:10px"><b class="gold">/parole polls</b> — vote in open availability polls.</p><div class="divider"></div><p class="tiny muted">Members must sign into the board and be approved by a guild officer before responding in Discord. The website remains the source of truth for roster assignments.</p></section></div></div>';
 }
 function renderAdmin(){
  const pending=state.profiles.filter(p=>p.role==='pending');
@@ -271,6 +292,11 @@ document.addEventListener('click',async event=>{
  if(phase!=='ready'||busy)return;
  if(b.dataset.page){if(b.dataset.page==='admin'&&!state.officer)return toast('Officer permissions required.');page=b.dataset.page;render();return}
  if(officerActions.has(a)&&!state.officer)return toast('Officer permissions required.');
+ if(a==='bot-check')return botAction('status');
+ if(a==='bot-register')return botAction('register');
+ if(a==='bot-post-raid')return botAction('post_raid',activeRaid()?.id);
+ if(a==='bot-post-roster')return botAction('post_roster',activeRaid()?.id);
+ if(a==='bot-post-poll')return botAction('post_poll',activePoll()?.id);
  if(a==='pick-poll'){state.selectedPoll=id;pollDraft=null;render()}
  else if(a==='save-vote'){
   updatePollDraft();const p=activePoll(),d=pollDraft;
@@ -309,6 +335,7 @@ document.addEventListener('change',async event=>{
  if(el.id==='charSelect'){state.selectedChar=el.value;render()}
  else if(el.id==='raidSelect'){state.selectedRaid=el.value;state.selectedTeam=null;render()}
  else if(el.id==='teamSelect'){state.selectedTeam=el.value;render()}
+ else if(el.id==='discordPollSelect'){state.selectedPoll=el.value;pollDraft=null;render()}
  else if(el.id==='pollChar'||el.classList.contains('poll-check')){const targetId=el.id,val=el.value;updatePollDraft();render();if(targetId)document.getElementById(targetId)?.focus();else [...document.querySelectorAll('.poll-check')].find(e=>e.value===val)?.focus()}
  else if(el.hasAttribute('data-slot')&&state.officer){
   const r=activeRaid(),t=r&&activeTeam(r),n=Number(el.dataset.slot),v=el.value||null;
